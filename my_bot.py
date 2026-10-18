@@ -1,26 +1,20 @@
 """
 my_bot.py - Vibe Wars tournament bot
-Strategy: Apex Hunter (self-contained: own pathfinding, no extra files)
+Strategy: Safe Hauler (self-contained: own pathfinding, no extra files)
 
-Design rules this file follows:
-  * ONE breadth-first search per turn (about 144 cells) -> well under 200 ms.
-  * No randomness, no time calls, no file access -> fully deterministic.
+Plan:
+  * Collect resources, avoid enemies, and bank in loads of 4+ units
+    (Hauler pays 1.25x for 3 units and 1.5x for 4 or more).
+  * Patrol the inner arena to find resources and supply waves.
+  * Fight only when cornered or for an easy kill.
+  * Grab and plant the Core when it is close and nobody is around.
+  * Always bank before the match ends (unbanked cargo scores 0).
+
+Safety rules this file follows:
+  * At most two breadth-first searches per turn (144 cells) -> a few ms.
+  * No randomness, no time calls, no file access -> deterministic.
   * Every action is checked against energy / range / board bounds first.
-  * decide() can never raise: any bug falls back to a safe legal action.
-"""
-
-"""
-OUTPUT
-(.venv) PS D:\outerheaven-vibewars-techfest26> python play.py --seeds 40              
-
-40 maps
-  wins            11/40
-  placements      1st=11 2nd=12 3rd=8 4th=9
-  avg score       249.5
-  avg banked      16.8
-  avg unbanked    8.4  (still carried at the end: scores nothing)
-  avg K/D/A       2.1 / 1.2 / 0.1
-
+  * decide() never raises: any bug falls back to a safe legal action.
 """
 
 from collections import deque
@@ -62,37 +56,23 @@ def _xy(value, default=(0, 0)):
 
 class MyBot(Bot):
     ABILITY = "SHIELD"
-    ROLE = "HUNTER"
+    ROLE = "HAULER"
 
     # ==================================================================
     # SHOP PHASE
     # ==================================================================
     def buy(self, shop):
-        """ARMOR first, then a railgun or scope. Never spends more than we have."""
+        """POCKETS (more cargo) first, then ARMOR, SCOPE, MEDPACK."""
         try:
             credits = int(shop.get("credits", 0))
             prices = shop.get("prices", {})
-
-            if credits >= 7:
-                wanted = ["ARMOR", "KIT_RAILGUN", "SCOPE"]
-            elif credits >= 5:
-                wanted = ["ARMOR", "KIT_RAILGUN"]
-            elif credits == 4:
-                wanted = ["ARMOR", "SCOPE"]
-            elif credits == 3:
-                wanted = ["KIT_RAILGUN"]
-            elif credits >= 2:
-                wanted = ["ARMOR"]
-            else:
-                wanted = []
-
             items, total = [], 0
-            for name in wanted:
+            for name in ("POCKETS", "ARMOR", "SCOPE", "KIT_MEDPACK"):
                 price = prices.get(name)
                 if price is not None and total + price <= credits:
                     items.append(name)
                     total += price
-            return {"role": "HUNTER", "items": items}
+            return {"role": "HAULER", "items": items}
         except Exception:
             return None  # keep ROLE, buy nothing
 
@@ -114,11 +94,7 @@ class MyBot(Bot):
             yield name, (nx, ny)
 
     def _bfs(self, start, walls, blocked, W, H):
-        """
-        Flood fill from `start`.
-        Returns (dist, first): steps to every reachable cell, and the first
-        direction to take from `start` to get there.
-        """
+        """Flood fill: (steps to each reachable cell, first direction to it)."""
         dist = {start: 0}
         first = {start: None}
         queue = deque([start])
@@ -163,8 +139,7 @@ class MyBot(Bot):
     def _safe_fallback(self, view):
         try:
             me = view["self"]
-            energy = me.get("energy", 0)
-            if energy >= 2:
+            if me.get("energy", 0) >= 2:
                 return Action.defend()
             board = view.get("board") or {}
             W, H = board.get("width", 12), board.get("height", 12)
@@ -184,11 +159,10 @@ class MyBot(Bot):
         energy = me.get("energy", 0)
         hp = me.get("hp", 0)
         max_hp = me.get("max_hp", 70)
-        my_id = me.get("id")
         ability_ready = bool(me.get("ability_ready")) and self.ABILITY is not None
         item = _name_of(me.get("item"))
         units = me.get("cargo_units", 0)
-        capacity = me.get("cargo_capacity", 4)
+        capacity = me.get("cargo_capacity", 5)
         base = _xy(me.get("base"), pos)
 
         board = view.get("board") or {}
@@ -203,16 +177,19 @@ class MyBot(Bot):
 
         enemies = list(view.get("visible_enemies") or [])
         epos = {(e["x"], e["y"]) for e in enemies}
+        live = [e for e in enemies if not e.get("protected", False)]
 
-        # Damage thresholds (attack 16-24, shoot 10-14, x1.5 in Blood Moon)
         sure_melee = 24 if blood else 16
         likely_melee = 32 if blood else 21
         sure_shot = 15 if blood else 10
         danger_hp = 36 if blood else 24
 
+        def threat_within(n):
+            return any(_cheb(pos, (e["x"], e["y"])) <= n for e in live)
+
         # ---------------- blast zones (bombs, airstrikes, orbitals) -----
         hazard = set()
-        cover = []  # (cells, turns_until_detonation)
+        cover = []
         for b in view.get("visible_bombs") or []:
             r = int(b.get("blast_radius", 1))
             det = b.get("turns_until_detonation", 3)
@@ -235,26 +212,38 @@ class MyBot(Bot):
             if energy >= 2:
                 return Action.defend()
 
-        # ---------------- one search for the whole turn -----------------
-        blocked = (epos | hazard) - {pos}
-        dist, first = self._bfs(pos, walls, blocked, W, H)
+        # ---------------- searches: "safe" avoids cells next to enemies -
+        hard = (epos | hazard) - {pos}
+        near_enemy = set()
+        for e in live:
+            ex, ey = e["x"], e["y"]
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    near_enemy.add((ex + dx, ey + dy))
+        soft = (hard | near_enemy) - {pos}
+        dist_s, first_s = self._bfs(pos, walls, soft, W, H)
+        dist, first = self._bfs(pos, walls, hard, W, H)
 
-        def approach(target, stop=0):
+        def approach(target, stop=0, safe_only=False):
             """First direction toward a cell (or to within `stop` of it)."""
             if _cheb(pos, target) <= stop:
                 return None
-            best = None
-            for cell, d in dist.items():
-                if d > 0 and _cheb(cell, target) <= stop:
-                    key = (d, cell)
-                    if best is None or key < best:
-                        best = key
-            return first[best[1]] if best else None
+            maps = [(dist_s, first_s)] if safe_only else [(dist_s, first_s), (dist, first)]
+            for dm, fm in maps:
+                best = None
+                for cell, d in dm.items():
+                    if d > 0 and _cheb(cell, target) <= stop:
+                        key = (d, cell)
+                        if best is None or key < best:
+                            best = key
+                if best:
+                    return fm[best[1]]
+            return None
 
-        def go(target, stop=0):
+        def go(target, stop=0, safe_only=False):
             if energy < 1:
                 return None
-            d = approach(target, stop)
+            d = approach(target, stop, safe_only)
             return Action.move(d) if d else None
 
         adjacent = [e for e in enemies if _cheb(pos, (e["x"], e["y"])) == 1]
@@ -277,7 +266,7 @@ class MyBot(Bot):
         if item == "MEDPACK" and hp <= 30 and max_hp - hp >= 25 and energy >= 4:
             return Action.use_item()
 
-        # ---------------- 3. melee ---------------------------------------
+        # ---------------- 3. melee (melee hits even if we walk away) ----
         if attackable and energy >= 5:
             finish = [e for e in attackable if e.get("hp", 999) <= likely_melee]
             pool = finish or (attackable if hp >= 35 else [])
@@ -287,7 +276,7 @@ class MyBot(Bot):
         if adjacent and energy >= 2 and hp < 35:
             return Action.defend()
 
-        # ---------------- 4. railgun (hits EVERY bot on the line) -------
+        # ---------------- 4. railgun (only if we hold one) --------------
         if item == "RAILGUN" and energy >= 4:
             best_dir, best_hits = None, 0
             for name in DIRECTION_DELTAS:
@@ -301,26 +290,21 @@ class MyBot(Bot):
             if best_dir:
                 return Action.use_item(direction=best_dir)
 
-        # ---------------- 5. shoot (first bot on the line only) ---------
+        # ---------------- 5. shoot only for a sure kill -----------------
         if energy >= 6:
             by_cell = {(e["x"], e["y"]): e for e in enemies}
             lethal = None
-            chip = None
             for name in DIRECTION_DELTAS:
                 for cell in self._ray(pos, name, 4, walls, W, H):
                     e = by_cell.get(cell)
                     if e is None:
                         continue
-                    if not e.get("protected", False) and e.get("in_vision", True):
-                        if e.get("hp", 999) <= sure_shot:
-                            lethal = lethal or name
-                        elif _cheb(pos, cell) >= 2:
-                            chip = chip or name
+                    if (not e.get("protected", False) and e.get("in_vision", True)
+                            and e.get("hp", 999) <= sure_shot):
+                        lethal = lethal or name
                     break  # first bot on the line absorbs the shot
             if lethal:
                 return Action.shoot(lethal)
-            if chip and energy >= 30 and hp >= 35:
-                return Action.shoot(chip)
 
         # ---------------- 6. time-critical banking ----------------------
         d_home = dist.get(base, _cheb(pos, base))
@@ -343,7 +327,8 @@ class MyBot(Bot):
 
         # ---------------- 8. collect what we stand on -------------------
         if energy >= 2:
-            if status == "GROUND" and (core.get("x"), core.get("y")) == pos:
+            if (status == "GROUND" and (core.get("x"), core.get("y")) == pos
+                    and not threat_within(4) and hp >= 35):
                 return Action.collect("CORE")
             if units < capacity:
                 here = [r for r in (view.get("visible_resources") or [])
@@ -356,123 +341,114 @@ class MyBot(Bot):
                 if here:
                     return Action.collect(here[0]["id"])
 
-        # ---------------- 9. kill tags (+15 / +10) ----------------------
+        # ---------------- 9. kill tags lying right next to us -----------
         tags = [t for t in (view.get("tags") or [])
-                if _cheb(pos, (t["x"], t["y"])) <= 3
-                and t.get("turns_left", 99) >= _cheb(pos, (t["x"], t["y"]))]
+                if _cheb(pos, (t["x"], t["y"])) <= 2
+                and t.get("turns_left", 99) >= _cheb(pos, (t["x"], t["y"]))
+                and not threat_within(1)]
         if tags:
             t = min(tags, key=lambda t: (_cheb(pos, (t["x"], t["y"])), t["x"], t["y"]))
-            mv = go((t["x"], t["y"]))
+            mv = go((t["x"], t["y"]), 0, True)
             if mv:
                 return mv
 
         # ---------------- 10. use special items -------------------------
         if energy >= 4:
-            near = [e for e in enemies
-                    if _cheb(pos, (e["x"], e["y"])) <= 3 and not e.get("protected", False)]
-            if item in ("REAPER", "OVERSHIELD") and near:
+            close = [e for e in live if _cheb(pos, (e["x"], e["y"])) <= 3]
+            if item in ("REAPER", "OVERSHIELD") and close:
+                return Action.use_item()
+            if item == "SMOKE" and close and units >= 2:
                 return Action.use_item()
             if item == "RADAR" and not enemies and turn >= 8:
                 return Action.use_item()
-            if item in ("AIRSTRIKE", "ORBITAL"):
-                min_d = 3 if item == "AIRSTRIKE" else 4  # stay outside our own blast
-                far = [e for e in enemies
-                       if e.get("in_vision", True) and not e.get("protected", False)
-                       and _cheb(pos, (e["x"], e["y"])) >= min_d]
-                if far:
-                    t = min(far, key=lambda e: (_cheb(pos, (e["x"], e["y"])), str(e.get("id"))))
-                    return Action.use_item(x=int(t["x"]), y=int(t["y"]))
 
-        # ---------------- 11. bank a full / decent load -----------------
-        if units > 0 and pos != base and (units >= capacity or units >= 3 or (overtime and units >= 1)):
-            mv = go(base)
-            if mv:
-                return mv
-
-        # ---------------- 12. the Core ----------------------------------
-        if hp >= 35 and core.get("x") is not None:
-            cpos = (core["x"], core["y"])
-            if status == "GROUND" and turn >= 8 and _cheb(pos, cpos) <= 6:
-                mv = go(cpos)
-                if mv:
-                    return mv
-            if status == "PLANTED" and str(core.get("planted_by")) != str(my_id) \
-                    and _cheb(pos, cpos) <= 8:
-                if _cheb(pos, cpos) <= 1:
-                    if energy >= 2:
-                        return Action.defend()  # hold position to defuse
-                else:
-                    mv = go(cpos, 1)
-                    if mv:
-                        return mv
-
-        # ---------------- 13. hunt the best target ----------------------
-        if hp >= 35:
-            targets = [e for e in enemies if not e.get("protected", False)]
-
-            def bounty(e):
-                reasons = e.get("mark_reasons") or []
-                s = 0
-                if "CROWN" in reasons or e.get("crowned"):
-                    s += 50
-                if "CORE" in reasons or e.get("carrying_core"):
-                    s += 40
-                if e.get("hp", 99) <= 30:
-                    s += 35
-                if "LOUD" in reasons:
-                    s += 20
-                if "CARGO" in reasons:
-                    s += 15
-                s -= _cheb(pos, (e["x"], e["y"])) * 3
-                return s
-
-            worth = [e for e in targets
-                     if _cheb(pos, (e["x"], e["y"])) <= 6
-                     or e.get("carrying_core") or e.get("crowned")]
-            if worth:
-                best = max(worth, key=lambda e: (bounty(e), str(e.get("id"))))
-                mv = go((best["x"], best["y"]), 1)
-                if mv:
-                    return mv
-
-        # ---------------- 14. resources ---------------------------------
-        if units < capacity:
-            res = [r for r in (view.get("visible_resources") or [])
-                   if (r["x"], r["y"]) in dist and dist[(r["x"], r["y"])] <= 6
-                   and (r["x"], r["y"]) != pos]
-            if res:
-                r = min(res, key=lambda r: (dist[(r["x"], r["y"])], -r.get("value", 0), str(r.get("id"))))
-                mv = go((r["x"], r["y"]))
-                if mv:
-                    return mv
-
-        # ---------------- 15. crates ------------------------------------
-        crates = [c for c in (view.get("crates") or [])
-                  if (c["x"], c["y"]) in dist and (c["x"], c["y"]) != pos
-                  and (item is None or c.get("legendary"))]
-        if crates:
-            c = min(crates, key=lambda c: (dist[(c["x"], c["y"])], str(c.get("id"))))
-            if dist[(c["x"], c["y"])] <= 8:
-                mv = go((c["x"], c["y"]))
-                if mv:
-                    return mv
-
-        # ---------------- 16. bank leftovers ----------------------------
+        # ---------------- 11. bank the load -----------------------------
         if units > 0 and pos != base:
+            want_bank = (
+                units >= 4                                  # 1.5x bonus
+                or units >= capacity
+                or (units >= 3 and (overtime or threat_within(4)))  # 1.25x bonus
+                or (units >= 2 and threat_within(3))        # danger: do not lose it
+                or (overtime and units >= 2)
+            )
+            if want_bank:
+                mv = go(base)
+                if mv:
+                    return mv
+
+        # ---------------- 12. the Core (only when close and calm) -------
+        if hp >= 35 and units <= 2 and core.get("x") is not None:
+            cpos = (core["x"], core["y"])
+            if (status == "GROUND" and turn >= 8 and _cheb(pos, cpos) <= 4
+                    and not threat_within(4)):
+                mv = go(cpos, 0, True)
+                if mv:
+                    return mv
+
+        # ---------------- 13. resources ---------------------------------
+        if units < capacity:
+            cands = []
+            for r in (view.get("visible_resources") or []):
+                cell = (r["x"], r["y"])
+                if cell == pos or cell not in dist_s:      # skip cells next to enemies
+                    continue
+                d = dist_s[cell]
+                if d > 8:
+                    continue
+                if turn + d + _cheb(cell, base) + 2 >= max_turns:
+                    continue                                # could not bank it in time
+                value = r.get("value", 1)
+                cands.append((-(value / (d + 1.0)), d, str(r.get("id")), cell))
+            if cands:
+                cands.sort()
+                mv = go(cands[0][3], 0, True)
+                if mv:
+                    return mv
+
+        # ---------------- 14. nothing to collect: bank what we have ----
+        if units >= 2 and pos != base:
+            mv = go(base)
+            if mv:
+                return mv
+        if units >= 1 and pos != base and (overtime or turn >= 24):
             mv = go(base)
             if mv:
                 return mv
 
-        # ---------------- 17. wait in the middle ------------------------
-        mid = [(W // 2 - 1, H // 2 - 1), (W // 2, H // 2 - 1),
-               (W // 2 - 1, H // 2), (W // 2, H // 2)]
-        centre = min(mid, key=lambda c: (_cheb(pos, c), c))
-        mv = go(centre, 1)
-        if mv:
-            return mv
+        # ---------------- 15. nearby crates ----------------------------
+        if item is None and not threat_within(3):
+            crates = [c for c in (view.get("crates") or [])
+                      if (c["x"], c["y"]) in dist_s and (c["x"], c["y"]) != pos
+                      and dist_s[(c["x"], c["y"])] <= 4]
+            if crates:
+                c = min(crates, key=lambda c: (dist_s[(c["x"], c["y"])], str(c.get("id"))))
+                mv = go((c["x"], c["y"]), 0, True)
+                if mv:
+                    return mv
 
-        if energy >= 35:
-            return Action.scan()
+        # ---------------- 16. patrol the inner arena to find resources --
+        a = max(1, W // 4)
+        b = W - 1 - a
+        c2 = max(1, H // 4)
+        d2 = H - 1 - c2
+        pts = [(a, c2), (b, c2), (b, d2), (a, d2)]
+        idx = getattr(self, "_pi", None)
+        if idx is None:
+            idx = min(range(len(pts)), key=lambda i: (_cheb(base, pts[i]), i))
+        arrived = False
+        if _cheb(pos, pts[idx]) <= 1:
+            idx = (idx + 1) % len(pts)
+            arrived = True
+        self._pi = idx
+        if arrived and energy >= 25 and not threat_within(4):
+            return Action.scan()  # wider look from here on the next turn
+        for k in range(len(pts)):
+            i = (idx + k) % len(pts)
+            mv = go(pts[i], 1)
+            if mv:
+                self._pi = i
+                return mv
+
         if energy >= 2:
             return Action.defend()
         return None  # -> safe fallback
