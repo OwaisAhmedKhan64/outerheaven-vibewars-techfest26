@@ -1,17 +1,6 @@
 """
 my_bot.py - Vibe Wars tournament bot (action protocol 2.0)
-
-PRIORITY ORDER (top wins):
-  0. SURVIVE   escape bombs / airstrikes, defend when a lethal hit is possible,
-               heal, flee when weak
-  1. KILL      melee finisher, railgun, ranged shots, offensive items
-  2. OBJECTIVE Core (plant / defuse), banking cargo, kill-tags, resources, crates
-  3. HUNT      stalk high-value targets
-  4. POSITION  hold the centre
-
-Only imports from vibe_sdk (Bot, Action, DIRECTION_DELTAS). No other imports.
-No randomness, no clock: fully deterministic.
-Every action is checked against energy / bounds / walls before it is returned.
+Strategy: Apex Hunter (Hardened Anti-Deadlock & Objective Prioritization)
 """
 
 from vibe_sdk import Bot, Action, DIRECTION_DELTAS
@@ -19,7 +8,7 @@ from vibe_sdk import Bot, Action, DIRECTION_DELTAS
 # --------------------------------------------------------------------------
 # Constants
 # --------------------------------------------------------------------------
-PREFERRED_ROLE = "HUNTER"   # change here to try HAULER / RUNNER / WARDEN / None
+PREFERRED_ROLE = "HUNTER"
 
 ORDER = ["NORTH", "NORTHEAST", "EAST", "SOUTHEAST",
          "SOUTH", "SOUTHWEST", "WEST", "NORTHWEST"]
@@ -67,8 +56,9 @@ def sign(v):
 # Per-turn context: parsed view + geometry helpers
 # --------------------------------------------------------------------------
 class _Ctx(object):
-    def __init__(self, view):
+    def __init__(self, bot_instance, view):
         me = view["self"]
+        self.bot = bot_instance
         self.view = view
         self.me = me
         self.my_id = me.get("id")
@@ -78,7 +68,7 @@ class _Ctx(object):
         self.energy = me.get("energy", 0) or 0
         self.protected = bool(me.get("protected"))
         self.item = me.get("item")
-        self.ability_ready = bool(me.get("ability_ready")) and me.get("ability") == "SHIELD"
+        self.ability_ready = bool(me.get("ability_ready"))
 
         board = view.get("board") or {}
         self.W = int(board.get("width", 12))
@@ -137,17 +127,14 @@ class _Ctx(object):
             self.blasts.append((b["x"], b["y"], rad, det, centre, edge))
         self.haz2 = self._hazard_set(2)
         self.haz3 = self._hazard_set(3)
-        # cells the pathfinder refuses to enter
         self.haz_block = self.haz3 if self.pos not in self.haz3 else self.haz2
 
         self._dm_me = None
         self._dm_home = None
 
-    # ---- energy -----------------------------------------------------
     def can(self, cost):
         return self.energy >= cost
 
-    # ---- hazards ----------------------------------------------------
     def _hazard_set(self, within):
         s = set()
         for (bx, by, rad, det, _c, _e) in self.blasts:
@@ -160,7 +147,6 @@ class _Ctx(object):
         return s
 
     def danger(self, cell):
-        """Worst-case blast damage at cell from blasts landing within 2 turns."""
         total = 0
         for (bx, by, rad, det, centre, edge) in self.blasts:
             if det <= 2 and cheb(cell, (bx, by)) <= rad:
@@ -181,7 +167,6 @@ class _Ctx(object):
                 best = min(best, det)
         return best
 
-    # ---- terrain ----------------------------------------------------
     def open_step(self, cell, dx, dy):
         nx, ny = cell[0] + dx, cell[1] + dy
         if not (0 <= nx < self.W and 0 <= ny < self.H):
@@ -233,7 +218,6 @@ class _Ctx(object):
         return cells
 
     def path_step(self, goal_fn, avoid):
-        """BFS; returns the first direction name toward the nearest goal cell."""
         start = self.pos
         if goal_fn(start):
             return None
@@ -260,17 +244,24 @@ class _Ctx(object):
         if not self.can(COST_MOVE):
             return None
         avoid = set(self.enemy_cells) | set(self.haz_block)
+        if self.bot.stuck_count >= 1 and self.bot.contested_cell:
+            avoid.add(self.bot.contested_cell)
+
         name = self.path_step(goal_fn, avoid)
+        if name is None and self.bot.stuck_count >= 1:
+            avoid.discard(self.bot.contested_cell)
+            name = self.path_step(goal_fn, avoid)
+
         if name is None:
             return None
+        dx, dy = DELTA[name]
+        self.bot.next_intended_cell = (self.pos[0] + dx, self.pos[1] + dy)
         return Action.move(name)
 
     def move_to_cell(self, target):
         return self.move_toward(lambda c: c == target)
 
-    # ---- threat model -----------------------------------------------
     def threat_at(self, cell):
-        """Worst-case damage per turn at `cell` from visible bots."""
         if self.protected:
             return 0
         total = 0
@@ -295,7 +286,6 @@ class _Ctx(object):
         return min(cheb(cell, (e["x"], e["y"])) for e in self.enemies)
 
     def safest_step(self):
-        """Neighbour cell that lowers threat (or increases distance); else None."""
         if not self.can(COST_MOVE):
             return None
         cur = (self.threat_at(self.pos), -self.nearest_enemy_dist(self.pos))
@@ -325,9 +315,13 @@ class MyBot(Bot):
     ABILITY = "SHIELD"
     ROLE = PREFERRED_ROLE
 
-    # ------------------------------------------------------------------
-    # Shop
-    # ------------------------------------------------------------------
+    def __init__(self, bot_id=None, **kwargs):
+        super().__init__(bot_id=bot_id, **kwargs)
+        self.last_pos = None
+        self.stuck_count = 0
+        self.next_intended_cell = None
+        self.contested_cell = None
+
     def buy(self, shop):
         try:
             credits = int(shop.get("credits", 0))
@@ -347,12 +341,19 @@ class MyBot(Bot):
         except Exception:
             return None
 
-    # ------------------------------------------------------------------
-    # Decision entry point
-    # ------------------------------------------------------------------
     def decide(self, view):
         try:
-            c = _Ctx(view)
+            me = view["self"]
+            curr_pos = (int(me["x"]), int(me["y"]))
+            if self.last_pos == curr_pos and self.next_intended_cell:
+                self.stuck_count += 1
+                self.contested_cell = self.next_intended_cell
+            else:
+                self.stuck_count = 0
+                self.contested_cell = None
+            self.last_pos = curr_pos
+
+            c = _Ctx(self, view)
             action = self._think(c)
             if action is not None:
                 return action
@@ -362,8 +363,8 @@ class MyBot(Bot):
 
     def _think(self, c):
         for stage in (self._survive, self._fight, self._ranged_and_items,
-                      self._core, self._bank, self._tags, self._resources,
-                      self._crates, self._stalk, self._idle):
+                      self._core, self._bank, self._tags, self._stalk,
+                      self._resources, self._crates, self._idle):
             action = stage(c)
             if action is not None:
                 return action
@@ -373,7 +374,6 @@ class MyBot(Bot):
     # TIER 0 - SURVIVAL
     # ==================================================================
     def _survive(self, c):
-        # ---- 0a. incoming blast on my cell --------------------------
         if c.pos in c.haz2:
             cur = c.danger(c.pos)
             best = None
@@ -391,14 +391,12 @@ class MyBot(Bot):
                         best = name
             if best is not None and best_key[0] < cur:
                 return Action.move(best)
-            # cannot reduce damage by moving: mitigate if it lands next turn
             if c.min_det_here(c.pos) <= 1:
                 if c.ability_ready and c.can(COST_ABILITY):
                     return Action.ability()
                 if c.can(COST_DEFEND):
                     return Action.defend()
 
-        # ---- 0b. lethal threat -> mitigate ---------------------------
         if not c.protected:
             threat = c.threat_at(c.pos)
             adjacent = any(cheb(c.pos, (e["x"], e["y"])) <= 1 for e in c.enemies)
@@ -407,27 +405,22 @@ class MyBot(Bot):
                     step = c.safest_step()
                     if step:
                         return Action.move(step)
-                if c.item == "OVERSHIELD" and not c.me.get("overshield_active") \
-                        and c.can(COST_ITEM):
+                if c.item == "OVERSHIELD" and not c.me.get("overshield_active") and c.can(COST_ITEM):
                     return Action.use_item()
                 if c.ability_ready and c.can(COST_ABILITY):
                     return Action.ability()
                 if c.can(COST_DEFEND):
                     return Action.defend()
 
-        # ---- 0c. heal -------------------------------------------------
-        if c.item == "MEDPACK" and c.can(COST_ITEM) and c.hp <= 35 \
-                and (c.max_hp - c.hp) >= 20:
+        if c.item == "MEDPACK" and c.can(COST_ITEM) and c.hp <= 35 and (c.max_hp - c.hp) >= 20:
             return Action.use_item()
 
-        # ---- 0d. flee when weak and enemies are close but not adjacent
         if not c.protected:
             flee_hp = 15 if c.overtime else 26
             near = [e for e in c.enemies if cheb(c.pos, (e["x"], e["y"])) <= 3]
             adjacent = [e for e in near if cheb(c.pos, (e["x"], e["y"])) <= 1]
             if c.hp <= flee_hp and near and not adjacent:
-                if c.item == "SMOKE" and c.can(COST_ITEM) \
-                        and c.nearest_enemy_dist(c.pos) >= 2:
+                if c.item == "SMOKE" and c.can(COST_ITEM) and c.nearest_enemy_dist(c.pos) >= 2:
                     return Action.use_item()
                 step = c.safest_step()
                 if step:
@@ -460,15 +453,13 @@ class MyBot(Bot):
     # TIER 1b - RANGED + ITEMS
     # ==================================================================
     def _ranged_and_items(self, c):
-        # railgun: 25 damage to every bot on the whole line
         if c.item == "RAILGUN" and c.can(COST_ITEM):
             best = None
             best_score = 0
             for name in ORDER:
                 cells = c.ray(c.pos, name, max(c.W, c.H))
                 cellset = set(cells)
-                hits = [e for e in c.enemies
-                        if (e["x"], e["y"]) in cellset and not e.get("protected")]
+                hits = [e for e in c.enemies if (e["x"], e["y"]) in cellset and not e.get("protected")]
                 if not hits:
                     continue
                 score = 0
@@ -482,7 +473,6 @@ class MyBot(Bot):
             if best is not None:
                 return Action.use_item(direction=best)
 
-        # SHOOT: first bot on the line within 4 cells
         if c.can(COST_SHOOT + 2):
             best = None
             best_key = None
@@ -508,29 +498,21 @@ class MyBot(Bot):
             if best is not None:
                 return Action.shoot(best)
 
-        # airstrike / orbital
         if c.item in ("AIRSTRIKE", "ORBITAL") and c.can(COST_ITEM):
             radius = 2 if c.item == "ORBITAL" else 1
             spot = self._blast_target(c, radius)
             if spot is not None:
                 return Action.use_item(x=spot[0], y=spot[1])
 
-        # reaper: double kill points while a fight is near
-        if c.item == "REAPER" and not c.me.get("reaper_active") \
-                and c.can(COST_ITEM + COST_ATTACK):
-            if any(cheb(c.pos, (e["x"], e["y"])) <= 3 and not e.get("protected")
-                   for e in c.enemies) and c.hp > c.threat_at(c.pos):
+        if c.item == "REAPER" and not c.me.get("reaper_active") and c.can(COST_ITEM + COST_ATTACK):
+            if any(cheb(c.pos, (e["x"], e["y"])) <= 3 and not e.get("protected") for e in c.enemies) and c.hp > c.threat_at(c.pos):
                 return Action.use_item()
 
-        # overshield when a fight is coming
-        if c.item == "OVERSHIELD" and not c.me.get("overshield_active") \
-                and c.can(COST_ITEM):
+        if c.item == "OVERSHIELD" and not c.me.get("overshield_active") and c.can(COST_ITEM):
             if any(cheb(c.pos, (e["x"], e["y"])) <= 3 for e in c.enemies):
                 return Action.use_item()
 
-        # radar: scout when nobody is in sight
-        if c.item == "RADAR" and not c.me.get("radar_active") and c.can(COST_ITEM + 5) \
-                and not c.enemies and c.turn >= 6:
+        if c.item == "RADAR" and not c.me.get("radar_active") and c.can(COST_ITEM + 5) and not c.enemies and c.turn >= 6:
             return Action.use_item()
         return None
 
@@ -542,7 +524,7 @@ class MyBot(Bot):
                 continue
             centre = (e["x"], e["y"])
             if cheb(centre, c.pos) < radius + 2:
-                continue  # keep clear of my own blast
+                continue
             hits = 0
             for o in c.enemies:
                 if cheb(centre, (o["x"], o["y"])) <= radius:
@@ -570,9 +552,7 @@ class MyBot(Bot):
         for p in c.view.get("uplink_pads") or []:
             pads.add((int(p[0]), int(p[1])))
 
-        # carrying: run to the nearest uplink pad
-        if c.me.get("carrying_core") or (status == "CARRIED"
-                                         and core.get("carried_by") == c.my_id):
+        if c.me.get("carrying_core") or (status == "CARRIED" and core.get("carried_by") == c.my_id):
             if c.pos in pads:
                 return Action.defend() if c.can(COST_DEFEND) else None
             return c.move_toward(lambda cell: cell in pads)
@@ -595,11 +575,12 @@ class MyBot(Bot):
 
         if status == "PLANTED":
             if core.get("planted_by") == c.my_id:
-                # guard my own plant: stay close, fight defusers
+                # GUARD OUR PLANT: Stay within 2 tiles and defend/attack
                 if cheb(c.pos, cpos) > 2:
                     return c.move_toward(lambda cell: cheb(cell, cpos) <= 2)
-                return None
-            # enemy plant: defuse (needs 2 consecutive turns within 1 cell)
+                return Action.defend() if c.can(COST_DEFEND) else None
+
+            # Defuse enemy plant
             if c.hp < 30:
                 return None
             if cheb(c.pos, cpos) <= 1:
@@ -617,16 +598,18 @@ class MyBot(Bot):
         if units <= 0:
             return None
         if c.pos == c.home:
-            return None  # banks automatically at end of turn
+            return None
         value = c.me.get("cargo_value", 0) or 0
         cap = c.me.get("cargo_capacity", 4) or 4
         d_home = c.dm_me.get(c.home)
         if d_home is None:
             return None
         threatened = any(cheb(c.pos, (e["x"], e["y"])) <= 3 for e in c.enemies)
-        must = (c.overtime or units >= cap or value >= 30
+
+        # Bank when holding >= 20 value or >= 2 units
+        must = (c.overtime or units >= cap or units >= 2 or value >= 20
                 or c.turns_left <= d_home + 3
-                or (threatened and value >= 12))
+                or (threatened and value >= 10))
         if must:
             return c.move_to_cell(c.home)
         return None
@@ -657,7 +640,52 @@ class MyBot(Bot):
         return None
 
     # ==================================================================
-    # TIER 2d - RESOURCES
+    # TIER 2d - STALK HIGH-VALUE TARGETS (Prioritized above generic farming)
+    # ==================================================================
+    def _stalk(self, c):
+        if c.hp < 30 and not c.overtime:
+            return None
+        best = None
+        best_score = -1e9
+        for e in c.enemies:
+            if e.get("protected"):
+                continue
+            ep = (e["x"], e["y"])
+            d = cheb(c.pos, ep)
+            reasons = e.get("mark_reasons") or []
+            vip = bool(e.get("crowned") or e.get("carrying_core")
+                       or "CROWN" in reasons or "CORE" in reasons
+                       or "PLANTER" in reasons)
+            if d > 7 and not (vip and d <= 12):
+                continue
+            crowd = sum(1 for o in c.enemies if cheb(ep, (o["x"], o["y"])) <= 2)
+            if crowd >= 3 and not c.overtime:
+                continue
+            score = 0
+            if e.get("crowned") or "CROWN" in reasons:
+                score += 50
+            if e.get("carrying_core") or "CORE" in reasons:
+                score += 60
+            if "PLANTER" in reasons:
+                score += 45
+            if "ON_FIRE" in reasons:
+                score += 20
+            if "LOUD" in reasons:
+                score += 8
+            if e.get("nemesis") or e.get("revenge"):
+                score += 15
+            score += max(0, 70 - e.get("hp", 70)) * 0.8
+            score += (e.get("cargo_value", 0) or 0) * 0.4
+            score -= d * 3
+            if score > best_score:
+                best_score = score
+                best = ep
+        if best is None:
+            return None
+        return c.move_toward(lambda cell: cheb(cell, best) <= 1)
+
+    # ==================================================================
+    # TIER 2e - RESOURCES
     # ==================================================================
     def _resources(self, c):
         units = c.me.get("cargo_units", 0) or 0
@@ -698,7 +726,7 @@ class MyBot(Bot):
         return c.move_to_cell(rp)
 
     # ==================================================================
-    # TIER 2e - CRATES & LEGENDARY DROP
+    # TIER 2f - CRATES & LEGENDARY DROP
     # ==================================================================
     def _crates(self, c):
         crates = c.view.get("crates") or []
@@ -724,7 +752,6 @@ class MyBot(Bot):
         if wants:
             wants.sort()
             return c.move_to_cell(wants[0][1])
-        # heading to the legendary landing zone during the warning
         inc = c.view.get("legendary_incoming")
         if inc and inc.get("x") is not None and c.hp >= 30:
             lp = (int(inc["x"]), int(inc["y"]))
@@ -732,53 +759,6 @@ class MyBot(Bot):
             if d is not None and d <= 8 and c.pos != lp:
                 return c.move_to_cell(lp)
         return None
-
-    # ==================================================================
-    # TIER 3 - STALK HIGH-VALUE TARGETS
-    # ==================================================================
-    def _stalk(self, c):
-        if c.hp < 35 and not c.overtime:
-            return None
-        best = None
-        best_score = -1e9
-        for e in c.enemies:
-            if e.get("protected"):
-                continue
-            ep = (e["x"], e["y"])
-            d = cheb(c.pos, ep)
-            reasons = e.get("mark_reasons") or []
-            vip = bool(e.get("crowned") or e.get("carrying_core")
-                       or "CROWN" in reasons or "CORE" in reasons
-                       or "PLANTER" in reasons)
-            if d > 7 and not (vip and d <= 12):
-                continue
-            # avoid walking into a crowd
-            crowd = sum(1 for o in c.enemies
-                        if cheb(ep, (o["x"], o["y"])) <= 2)
-            if crowd >= 3 and not c.overtime:
-                continue
-            score = 0
-            if e.get("crowned") or "CROWN" in reasons:
-                score += 50
-            if e.get("carrying_core") or "CORE" in reasons:
-                score += 60
-            if "PLANTER" in reasons:
-                score += 45
-            if "ON_FIRE" in reasons:
-                score += 20
-            if "LOUD" in reasons:
-                score += 8
-            if e.get("nemesis") or e.get("revenge"):
-                score += 15
-            score += max(0, 70 - e.get("hp", 70)) * 0.6
-            score += (e.get("cargo_value", 0) or 0) * 0.4
-            score -= d * 4
-            if score > best_score:
-                best_score = score
-                best = ep
-        if best is None:
-            return None
-        return c.move_toward(lambda cell: cheb(cell, best) <= 1)
 
     # ==================================================================
     # TIER 4 - HOLD THE CENTRE
@@ -794,16 +774,12 @@ class MyBot(Bot):
                 step = c.move_to_cell(reachable[0][1])
                 if step is not None:
                     return step
-        # holding: scout when rich in energy, otherwise brace
         if c.energy >= 30 and not c.me.get("scan_active") and c.can(COST_SCAN):
             return Action.scan()
         if c.can(COST_DEFEND):
             return Action.defend()
         return None
 
-    # ==================================================================
-    # Fallbacks (always return something legal-looking)
-    # ==================================================================
     def _fallback(self, c):
         if c.can(COST_MOVE):
             for name in ORDER:
